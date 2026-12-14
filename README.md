@@ -162,7 +162,7 @@ npm test
 python -m py_compile D:\skills-hub\skillsync.py
 ```
 
-`npm test` runs the dependency-free `test/library.test.mjs` suite with Node's built-in test runner (temporary library/target directories; covers switching, idempotent re-apply, foreign-link safety, target validation, and save/reorder). CI runs it on Node 22.
+`npm test` runs the dependency-free `test/library.test.mjs` suite with Node's built-in test runner (temporary library/target directories; covers switching, idempotent re-apply, foreign-link safety, target validation, and save/reorder).
 
 Additional manual tests that do not require DSH:
 
