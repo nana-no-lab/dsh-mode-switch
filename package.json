@@ -1,0 +1,59 @@
+{
+  "name": "dsh-mode-switch",
+  "version": "0.2.0",
+  "description": "Switch between whole sets of DSH skills from the composer, with a hub backend and a generic library backend.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "check": "node --check index.js && node --check client.js",
+    "test": "node --test"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./modes.example.json": "./modes.example.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "modes.example.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.3-0"
+  },
+  "author": "nana-no-lab",
+  "license": "MIT",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "skills",
+    "modes",
+    "composer"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nana-no-lab/dsh-mode-switch.git"
+  },
+  "homepage": "https://github.com/nana-no-lab/dsh-mode-switch#readme",
+  "bugs": {
+    "url": "https://github.com/nana-no-lab/dsh-mode-switch/issues"
+  }
+}
