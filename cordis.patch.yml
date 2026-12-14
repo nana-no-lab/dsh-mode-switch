@@ -1,0 +1,4 @@
+# dsh-mode-switch bundle patch: one host row over the Web or Desktop profile.
+- insert:
+    - id: dsh-mode-switch
+      name: dsh-mode-switch
