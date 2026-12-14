@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "技能模式切换 (dsh-mode-switch)",
+    "description": "在对话框底部一键切换整套技能模式：支持通用技能库（Node 管理链接）和你现有的 skills hub（skillsync.py）两种后端，模式定义放在一个 JSON 文件里。"
+  }
+}
