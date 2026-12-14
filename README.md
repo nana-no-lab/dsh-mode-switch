@@ -17,7 +17,7 @@ The plugin picks `library` when its modes file exists, otherwise `hub` when a hu
 # In a DSH session, install the bundle directory:
 #   plugin_manager install_bundle target=<absolute path to this directory>
 #
-# Or from the published package:
+# Once the npm package is published:
 dsh plugin --profile web add dsh-mode-switch
 ```
 
