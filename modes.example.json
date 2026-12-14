@@ -1,0 +1,22 @@
+{
+  "library": "C:/Users/you/.dsh/skills-library",
+  "target": "C:/Users/you/project/.dsh/skills",
+  "modes": {
+    "all": {
+      "label": "全部技能",
+      "all": true
+    },
+    "writing": {
+      "label": "写作",
+      "skills": ["academic-writing"]
+    },
+    "coding": {
+      "label": "开发",
+      "skills": ["debug-expert", "plan-review"]
+    },
+    "quiet": {
+      "label": "清空",
+      "skills": []
+    }
+  }
+}
