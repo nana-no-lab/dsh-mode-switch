@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Skill mode switcher (dsh-mode-switch)",
+    "description": "Switch whole sets of skills from the composer dock. Choose a generic skill library managed by Node or an existing skills hub driven by skillsync.py; modes live in one JSON file."
+  }
+}
