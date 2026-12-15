@@ -54,6 +54,134 @@ export function modesFilePath(config) {
   return fromConfig || process.env.DSH_MODE_MODES_FILE || path.join(dshHome(), "mode-switch", "modes.json");
 }
 
+/* ------------------------------------------------------------------ */
+/* Persistent history, preferences and change revision                 */
+/* ------------------------------------------------------------------ */
+
+const HISTORY_LIMIT = 10;
+const UNDO_MIN_SECONDS = 3;
+const UNDO_MAX_SECONDS = 120;
+const UNDO_DEFAULT_SECONDS = 10;
+
+export function historyFilePath(config) {
+  const fromConfig = config && typeof config.historyFile === "string" ? config.historyFile.trim() : "";
+  return fromConfig || process.env.DSH_MODE_HISTORY_FILE || path.join(dshHome(), "mode-switch", "history.json");
+}
+
+export function prefsFilePath(config) {
+  const fromConfig = config && typeof config.prefsFile === "string" ? config.prefsFile.trim() : "";
+  return fromConfig || process.env.DSH_MODE_PREFS_FILE || path.join(dshHome(), "mode-switch", "preferences.json");
+}
+
+function emptyHistory() {
+  return { version: 1, past: [], future: [] };
+}
+
+function sanitizeHistoryEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  if (entry.kind !== "switch" && entry.kind !== "save") return null;
+  if (typeof entry.id !== "string" || !entry.id) return null;
+  if (typeof entry.label !== "string") return null;
+  const clean = { id: entry.id, kind: entry.kind, label: entry.label, time: Number.isFinite(entry.time) ? entry.time : 0 };
+  if (entry.kind === "switch") {
+    if (entry.before !== null && typeof entry.before !== "string") return null;
+    if (entry.after !== null && typeof entry.after !== "string") return null;
+    clean.before = entry.before === undefined ? null : entry.before;
+    clean.after = entry.after === undefined ? null : entry.after;
+  } else {
+    if (!entry.before || typeof entry.before !== "object" || Array.isArray(entry.before)) return null;
+    if (!entry.after || typeof entry.after !== "object" || Array.isArray(entry.after)) return null;
+    clean.before = entry.before;
+    clean.after = entry.after;
+  }
+  return clean;
+}
+
+/** Read history.json; a missing or damaged file is treated as empty history. */
+export async function readHistory(file) {
+  let text;
+  try {
+    text = await readFile(file, "utf8");
+  } catch {
+    return emptyHistory();
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return emptyHistory();
+  }
+  if (!data || typeof data !== "object") return emptyHistory();
+  const pick = (list) =>
+    (Array.isArray(list) ? list.map(sanitizeHistoryEntry).filter(Boolean) : []).slice(-HISTORY_LIMIT);
+  return { version: 1, past: pick(data.past), future: pick(data.future) };
+}
+
+async function writeJsonFile(file, value) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", "utf8");
+  await rename(temporary, file);
+}
+
+/** The public shape is deliberately small: no mode snapshots leave the host. */
+export function publicHistory(history) {
+  const brief = (list) => list.map((entry) => ({ id: entry.id, kind: entry.kind, label: entry.label, time: entry.time }));
+  return { past: brief(history.past), future: brief(history.future), limit: HISTORY_LIMIT };
+}
+
+export async function readPrefs(file) {
+  let data = null;
+  try {
+    data = JSON.parse(await readFile(file, "utf8"));
+  } catch {
+    data = null;
+  }
+  const raw = data && Number(data.undoSeconds);
+  const value = Number.isFinite(raw) ? Math.round(raw) : UNDO_DEFAULT_SECONDS;
+  return { undoSeconds: Math.min(UNDO_MAX_SECONDS, Math.max(UNDO_MIN_SECONDS, value)) };
+}
+
+export function validUndoSeconds(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= UNDO_MIN_SECONDS && n <= UNDO_MAX_SECONDS ? n : null;
+}
+
+/** Snapshot only the editable part of a mode list; safe to persist in history.json. */
+export function snapshotModes(modes) {
+  const result = {};
+  for (const mode of Array.isArray(modes) ? modes : []) {
+    if (!mode || typeof mode.key !== "string") continue;
+    const spec = {
+      label: typeof mode.label === "string" ? mode.label : mode.key,
+      skills: Array.isArray(mode.skills) ? [...mode.skills] : [],
+    };
+    if (mode.all === true) spec.all = true;
+    if (Array.isArray(mode.agentsSkills)) spec.agentsSkills = [...mode.agentsSkills];
+    if (typeof mode.prompt === "string" && mode.prompt) spec.prompt = mode.prompt;
+    result[mode.key] = spec;
+  }
+  return result;
+}
+
+/** One-line Chinese summary of a save, used as the history entry label. */
+export function describeModesChange(before, after) {
+  const b = before || {};
+  const a = after || {};
+  const owns = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  const added = Object.keys(a).filter((key) => !owns(b, key)).length;
+  const removed = Object.keys(b).filter((key) => !owns(a, key)).length;
+  const modified = Object.keys(a).filter((key) => owns(b, key) && JSON.stringify(a[key]) !== JSON.stringify(b[key])).length;
+  const parts = [];
+  if (added) parts.push(`新增 ${added} 个`);
+  if (modified) parts.push(`修改 ${modified} 个`);
+  if (removed) parts.push(`删除 ${removed} 个`);
+  if (parts.length === 0) {
+    parts.push(JSON.stringify(Object.keys(b)) === JSON.stringify(Object.keys(a)) ? "未改变模式" : "调整了顺序");
+  }
+  return `保存：${parts.join("、")}`;
+}
+
 function sameSet(a, b) {
   if (a.size !== b.size) return false;
   for (const value of a) if (!b.has(value)) return false;
@@ -333,49 +461,6 @@ async function discoverExtra(extra) {
   return { extra, available, present, warnings };
 }
 
-async function applyExtraMode(extraState, spec) {
-  const warnings = [];
-  const output = [];
-  if (!extraState.extra || !Array.isArray(spec.agentsSkills)) {
-    return { warnings, output, changed: false };
-  }
-  const wanted = new Set(spec.agentsSkills);
-  for (const skill of wanted) {
-    if (!extraState.available.has(skill)) warnings.push(`用户级技能不存在：${skill}`);
-  }
-  for (const entry of extraState.present.values()) {
-    if (!entry.managed || wanted.has(entry.name) || !extraState.available.has(entry.name)) continue;
-    try {
-      await removeLink(entry.linkPath);
-      output.push(`- 用户级 ${entry.name}`);
-    } catch (error) {
-      warnings.push(`用户级 ${entry.name}：移除失败 ${String((error && error.message) || error)}`);
-    }
-  }
-  for (const skill of wanted) {
-    const available = extraState.available.get(skill);
-    if (!available) continue;
-    const existing = extraState.present.get(skill);
-    if (existing) {
-      if (!existing.managed) {
-        warnings.push(`用户级 ${skill}：已有同名目录或外部链接，保持原样`);
-        continue;
-      }
-      if (existing.target && pathKey(existing.target) === pathKey(available.source)) continue;
-      warnings.push(`用户级 ${skill}：链接指向别处，保持原样`);
-      continue;
-    }
-    try {
-      await mkdir(extraState.extra.dir, { recursive: true });
-      await createLink(available.source, path.join(extraState.extra.dir, skill));
-      output.push(`+ 用户级 ${skill}`);
-    } catch (error) {
-      warnings.push(`用户级 ${skill}：创建失败 ${String((error && error.message) || error)}`);
-    }
-  }
-  return { warnings, output, changed: true };
-}
-
 async function removeLink(dest) {
   try {
     await rmdir(dest);
@@ -469,17 +554,19 @@ export async function loadLibraryState(config) {
   };
 }
 
-/** Apply one mode with Node-managed links; never touches unmanaged directories. */
-export async function switchLibraryMode(config, mode) {
+/**
+ * Work out everything a switch would do, without touching the filesystem.
+ * `switchLibraryMode` executes the plan and `previewLibraryMode` reports it.
+ */
+async function buildLibraryPlan(config, mode) {
   if (typeof mode !== "string" || !/^[^\s/\\]{1,64}$/.test(mode)) {
     return { ok: false, status: 400, code: "invalid-mode", message: "模式名无效" };
   }
   const resolved = await readLibraryConfig(config);
-  const before = await loadLibraryState(config);
-  const spec = resolved.modes[mode];
-  if (!spec) {
+  if (!Object.prototype.hasOwnProperty.call(resolved.modes, mode) || !resolved.modes[mode]) {
     return { ok: false, status: 400, code: "unknown-mode", message: `未知模式：${mode}` };
   }
+  const spec = resolved.modes[mode];
   const { skills, duplicates } = await discoverSkills(resolved.libraryDir);
   const extraState = await discoverExtra(resolved.extra);
   const present = await readTargetNames(resolved.targetDir);
@@ -489,12 +576,14 @@ export async function switchLibraryMode(config, mode) {
   const warnings = duplicates.map(
     (entry) => `重复技能名 ${entry.name}：使用 ${entry.first}，忽略 ${entry.skipped}`,
   );
+  warnings.push(...extraState.warnings);
   for (const skill of declared) {
     if (!eligible.has(skill)) warnings.push(`技能不存在，已跳过：${skill}`);
   }
 
   const creations = [];
   const removals = [];
+  const unchanged = [];
   const blocked = [];
 
   for (const name of present) {
@@ -526,35 +615,145 @@ export async function switchLibraryMode(config, mode) {
         const resolvedValue = path.resolve(value);
         return process.platform === "win32" ? resolvedValue.toLowerCase() : resolvedValue;
       };
-      if (resolvedLink !== null && normalize(resolvedLink) === normalize(resolvedSource)) continue;
+      if (resolvedLink !== null && normalize(resolvedLink) === normalize(resolvedSource)) {
+        unchanged.push(name);
+        continue;
+      }
       blocked.push(`${name}: 已有同名目录或链接，保持原样`);
       continue;
     }
     creations.push({ name, source: skills.get(name), dest: path.join(resolved.targetDir, name) });
   }
+  creations.sort((a, b) => a.name.localeCompare(b.name));
+  removals.sort((a, b) => a.name.localeCompare(b.name));
+  unchanged.sort((a, b) => a.localeCompare(b));
 
-  if (creations.length > 0) await mkdir(resolved.targetDir, { recursive: true });
+  const extraCreations = [];
+  const extraRemovals = [];
+  const extraUnchanged = [];
+  if (extraState.extra && Array.isArray(spec.agentsSkills)) {
+    const wanted = new Set(spec.agentsSkills);
+    for (const skill of wanted) {
+      if (!extraState.available.has(skill)) warnings.push(`用户级技能不存在：${skill}`);
+    }
+    for (const entry of extraState.present.values()) {
+      if (!entry.managed || wanted.has(entry.name) || !extraState.available.has(entry.name)) continue;
+      extraRemovals.push({ name: entry.name, path: entry.linkPath });
+    }
+    for (const skill of wanted) {
+      const available = extraState.available.get(skill);
+      if (!available) continue;
+      const existing = extraState.present.get(skill);
+      if (existing) {
+        if (!existing.managed) {
+          blocked.push(`用户级 ${skill}：已有同名目录或外部链接，保持原样`);
+          continue;
+        }
+        if (existing.target && pathKey(existing.target) === pathKey(available.source)) {
+          extraUnchanged.push(skill);
+          continue;
+        }
+        blocked.push(`用户级 ${skill}：链接指向别处，保持原样`);
+        continue;
+      }
+      extraCreations.push({ name: skill, source: available.source, dest: path.join(extraState.extra.dir, skill) });
+    }
+    extraCreations.sort((a, b) => a.name.localeCompare(b.name));
+    extraRemovals.sort((a, b) => a.name.localeCompare(b.name));
+    extraUnchanged.sort((a, b) => a.localeCompare(b));
+  }
+  return {
+    ok: true,
+    resolved,
+    spec,
+    label: (spec && typeof spec.label === "string" && spec.label) || mode,
+    mode,
+    extraState,
+    creations,
+    removals,
+    unchanged,
+    extraCreations,
+    extraRemovals,
+    extraUnchanged,
+    blocked,
+    warnings,
+  };
+}
+
+/** Read-only preview of what switching to `mode` would add, remove or leave alone. */
+export async function previewLibraryMode(config, mode) {
+  const plan = await buildLibraryPlan(config, mode);
+  if (!plan.ok) return plan;
+  return {
+    ok: true,
+    data: {
+      mode: plan.mode,
+      label: plan.label,
+      add: plan.creations.map((item) => item.name),
+      remove: plan.removals.map((item) => item.name),
+      unchanged: plan.unchanged.slice(),
+      extraAdd: plan.extraCreations.map((item) => item.name),
+      extraRemove: plan.extraRemovals.map((item) => item.name),
+      extraUnchanged: plan.extraUnchanged.slice(),
+      blocked: plan.blocked.slice(),
+      warnings: plan.warnings.slice(),
+    },
+  };
+}
+
+/** Apply one mode with Node-managed links; never touches unmanaged directories. */
+export async function switchLibraryMode(config, mode) {
+  const plan = await buildLibraryPlan(config, mode);
+  if (!plan.ok) return plan;
+  const { resolved, extraState } = plan;
+  const blocked = plan.blocked.slice();
+  const added = [];
+  const removed = [];
+  const extraAdded = [];
+  const extraRemoved = [];
+
+  if (plan.creations.length > 0) await mkdir(resolved.targetDir, { recursive: true });
   const output = [];
-  for (const item of removals) {
+  for (const item of plan.removals) {
     try {
       await removeLink(item.dest);
       output.push(`- ${item.name}`);
+      removed.push(item.name);
     } catch (error) {
       blocked.push(`${item.name}: 移除失败 ${String((error && error.message) || error)}`);
     }
   }
-  for (const item of creations) {
+  for (const item of plan.creations) {
     try {
       await createLink(item.source, item.dest);
       output.push(`+ ${item.name}`);
+      added.push(item.name);
     } catch (error) {
       blocked.push(`${item.name}: 创建失败 ${String((error && error.message) || error)}`);
     }
   }
-  const extraResult = await applyExtraMode(extraState, spec);
-  output.push(...extraResult.output);
-  warnings.push(...extraResult.warnings);
-  warnings.push(...blocked);
+  if (extraState.extra && plan.extraCreations.length > 0) {
+    await mkdir(extraState.extra.dir, { recursive: true });
+  }
+  for (const item of plan.extraRemovals) {
+    try {
+      await removeLink(item.path);
+      output.push(`- 用户级 ${item.name}`);
+      extraRemoved.push(item.name);
+    } catch (error) {
+      blocked.push(`用户级 ${item.name}：移除失败 ${String((error && error.message) || error)}`);
+    }
+  }
+  for (const item of plan.extraCreations) {
+    try {
+      await createLink(item.source, item.dest);
+      output.push(`+ 用户级 ${item.name}`);
+      extraAdded.push(item.name);
+    } catch (error) {
+      blocked.push(`用户级 ${item.name}：创建失败 ${String((error && error.message) || error)}`);
+    }
+  }
+  const warnings = [...plan.warnings, ...blocked];
   const after = await loadLibraryState(config);
   return {
     ok: true,
@@ -563,6 +762,15 @@ export async function switchLibraryMode(config, mode) {
       output: output.join("\n"),
       warnings,
       reached: after.current === mode,
+      changes: {
+        added,
+        removed,
+        unchanged: plan.unchanged.slice(),
+        extraAdded,
+        extraRemoved,
+        extraUnchanged: plan.extraUnchanged.slice(),
+        blocked,
+      },
     },
   };
 }
@@ -626,6 +834,284 @@ export async function saveLibraryModes(config, modes) {
     if (applied.ok) state = applied.data;
   }
   return state;
+}
+
+/* ------------------------------------------------------------------ */
+/* First-run setup for the library backend                             */
+/* ------------------------------------------------------------------ */
+
+const SETUP_TEMPLATES = ["categories", "all-empty", "all-only"];
+
+function defaultTargetDir(config, workspaceDir) {
+  const fromConfig = config && typeof config.target === "string" ? config.target.trim() : "";
+  if (fromConfig) return path.resolve(fromConfig);
+  if (process.env.DSH_MODE_TARGET) return path.resolve(process.env.DSH_MODE_TARGET);
+  const fromWorkspace = typeof workspaceDir === "string" ? workspaceDir.trim() : "";
+  if (fromWorkspace) return path.resolve(fromWorkspace, ".dsh", "skills");
+  return path.resolve(process.cwd(), ".dsh", "skills");
+}
+
+function slugModeKey(label, used) {
+  const base = String(label || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28) || "group";
+  let key = base;
+  let index = 2;
+  while (used.has(key)) key = `${base}-${index++}`;
+  used.add(key);
+  return key;
+}
+
+/** Common ancestor directory of several paths, or null when none exists. */
+function commonAncestorPath(dirs) {
+  if (!Array.isArray(dirs) || dirs.length === 0) return null;
+  const split = (value) => path.resolve(value).split(path.sep).filter((part, index) => part !== "" || index === 0);
+  const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+  let parts = split(dirs[0]);
+  for (const dir of dirs.slice(1)) {
+    const other = split(dir);
+    let index = 0;
+    while (index < parts.length && index < other.length && same(parts[index], other[index])) index++;
+    if (index === 0) return null;
+    parts = parts.slice(0, index);
+  }
+  const joined = parts.join(path.sep);
+  return path.isAbsolute(joined) ? joined : `${joined}${path.sep}`;
+}
+
+async function realDirInfo(dir) {
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return { isDir: true, hasSkill: entries.some((entry) => entry.isFile() && entry.name === "SKILL.md") };
+  } catch {
+    return { isDir: false, hasSkill: false };
+  }
+}
+
+/**
+ * Follow platform links inside a candidate directory (for example
+ * ~/.dsh/skills whose entries are junctions into D:\skills-hub\skills) and
+ * infer the real library root they point at. Read-only; never throws.
+ */
+async function deriveLibraryFromLinks(root) {
+  const resolvedRoot = path.resolve(root);
+  let realRoot;
+  try {
+    realRoot = await realpath(resolvedRoot);
+  } catch {
+    return null;
+  }
+  let start = resolvedRoot;
+  if (pathKey(realRoot) !== pathKey(resolvedRoot)) {
+    // The candidate directory itself is a link: its real target is the library.
+    start = realRoot;
+    const info = await realDirInfo(start);
+    if (!info.isDir) return null;
+    if (info.hasSkill) start = path.dirname(start);
+  } else {
+    let entries;
+    try {
+      entries = await readdir(start, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    const anchors = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || !entry.isSymbolicLink()) continue;
+      let real;
+      try {
+        real = await realpath(path.join(start, entry.name));
+      } catch {
+        continue;
+      }
+      const info = await realDirInfo(real);
+      if (!info.isDir) continue;
+      anchors.push(info.hasSkill ? path.dirname(real) : real);
+    }
+    if (anchors.length === 0) return null;
+    const common = commonAncestorPath(anchors);
+    if (!common) return null;
+    start = common;
+    const info = await realDirInfo(start);
+    if (info.hasSkill) {
+      const parent = path.dirname(start);
+      if (parent !== start) start = parent;
+    }
+  }
+  const discovered = await discoverSkills(start);
+  return discovered.skills.size > 0 ? start : null;
+}
+
+/**
+ * Describe a fresh library setup without writing anything: look for existing
+ * skill directories in a few conventional places so the first run can be a
+ * single click. Nothing outside the returned description is touched.
+ */
+export async function librarySetupState(config = {}, workspaceDir = "") {
+  const targetDir = defaultTargetDir(config, workspaceDir);
+  const explicit = (config && typeof config.library === "string" && config.library.trim()) || process.env.DSH_MODE_LIBRARY || "";
+  const seen = new Set();
+  const raw = [];
+  const add = (dir, preferred) => {
+    if (typeof dir !== "string" || !dir.trim()) return;
+    const resolved = path.resolve(dir.trim());
+    const key = pathKey(resolved);
+    if (seen.has(key)) return;
+    seen.add(key);
+    raw.push({ dir: resolved, preferred });
+  };
+  add(explicit, true);
+  add(path.join(os.homedir(), ".agents", "skills"), false);
+  add(path.join(os.homedir(), ".dsh", "skills"), false);
+  add(path.join(os.homedir(), ".dsh", "skills-library"), false);
+  add(path.join(process.cwd(), "skills"), false);
+  add(path.join(process.cwd(), ".dsh", "skills-library"), false);
+  add(path.join(hubDir(config || {}), "skills"), false);
+  const candidates = [];
+  const candidateKeys = new Set();
+  const consider = async (dir, meta = {}) => {
+    const resolved = path.resolve(dir);
+    const key = pathKey(resolved);
+    if (candidateKeys.has(key)) {
+      if (meta.derived) {
+        const existing = candidates.find((entry) => pathKey(entry.library) === key);
+        if (existing) existing.derived = true;
+      }
+      return;
+    }
+    if (!existsSync(resolved)) return;
+    const same = key === pathKey(targetDir);
+    const insideTarget = isInside(key, pathKey(targetDir));
+    const targetInside = isInside(pathKey(targetDir), key);
+    if (same || insideTarget || targetInside) return;
+    let discovered;
+    try {
+      discovered = await discoverSkills(resolved);
+    } catch {
+      return;
+    }
+    if (discovered.skills.size === 0) return;
+    const categories = [...new Set(discovered.categories.values())];
+    const derived = Boolean(meta.derived);
+    candidateKeys.add(key);
+    candidates.push({
+      library: resolved,
+      count: discovered.skills.size,
+      categories: categories.slice(0, 8),
+      examples: [...discovered.skills.keys()].slice(0, 4),
+      preferred: Boolean(meta.preferred),
+      derived,
+      score: discovered.skills.size + categories.length * 2,
+    });
+  };
+  if (existsSync(targetDir)) {
+    // A workspace that already links its skills points straight at the real library.
+    const fromTarget = await deriveLibraryFromLinks(targetDir);
+    if (fromTarget) await consider(fromTarget, { derived: true });
+  }
+  for (const item of raw) {
+    if (!existsSync(item.dir)) continue;
+    const derived = await deriveLibraryFromLinks(item.dir);
+    const isAlias = Boolean(derived) && pathKey(derived) !== pathKey(item.dir);
+    if (isAlias) {
+      // The candidate is itself a link farm: offer the real library, not the alias.
+      await consider(derived, { preferred: item.preferred, derived: true });
+      continue;
+    }
+    await consider(item.dir, { preferred: item.preferred });
+    if (derived) await consider(derived, { derived: true });
+  }
+  candidates.sort((a, b) =>
+    Number(b.preferred) - Number(a.preferred)
+    || b.score - a.score
+    || b.count - a.count
+    || a.library.localeCompare(b.library));
+  const defaultLibrary = candidates.length > 0 ? candidates[0].library : "";
+  return {
+    backend: "library",
+    editable: true,
+    needsSetup: true,
+    modesFile: modesFilePath(config),
+    target: targetDir,
+    targetSource: config && typeof config.target === "string" && config.target.trim()
+      ? "config"
+      : (process.env.DSH_MODE_TARGET ? "env" : (workspaceDir ? "workspace" : "cwd")),
+    library: defaultLibrary,
+    modes: [],
+    catalog: [],
+    total: 0,
+    selected: 0,
+    current: null,
+    extra: { enabled: false, dir: null, libraries: [], selected: 0, skills: [] },
+    warnings: [],
+    setup: {
+      candidates,
+      templates: [...SETUP_TEMPLATES],
+      defaultTemplate: "categories",
+      target: targetDir,
+      defaultLibrary,
+      recommended: candidates.length > 0
+        ? { library: defaultLibrary, target: targetDir, template: "categories" }
+        : null,
+    },
+  };
+}
+
+/**
+ * Create the library modes file for the first time. Refuses to overwrite an
+ * existing file; the target directory is never created or modified here.
+ */
+export async function setupLibrary(config = {}, options = {}) {
+  const file = modesFilePath(config);
+  if (existsSync(file)) {
+    const error = new Error(`模式配置已存在：${file}。不会覆盖，请直接在插件里编辑。`);
+    error.code = "already-configured";
+    throw error;
+  }
+  const libraryInput = options && typeof options.library === "string" ? options.library.trim() : "";
+  const targetInput = options && typeof options.target === "string" ? options.target.trim() : "";
+  if (!libraryInput) throw new Error("请填写技能库目录（里面是包含 SKILL.md 的技能文件夹）");
+  if (!targetInput) throw new Error("请填写目标目录（通常是工作区的 .dsh/skills）");
+  const libraryDir = path.resolve(libraryInput);
+  const targetDir = path.resolve(targetInput);
+  if (!existsSync(libraryDir)) throw new Error(`技能库目录不存在：${libraryDir}`);
+  if (libraryDir === targetDir || isInside(pathKey(targetDir), pathKey(libraryDir))) {
+    throw new Error("target 不能等于或位于 library 内部，否则切换会删掉技能库本身");
+  }
+  if (isInside(pathKey(libraryDir), pathKey(targetDir))) {
+    throw new Error("技能库不能位于 target 内部，请换一个目录");
+  }
+  const { skills, categories } = await discoverSkills(libraryDir);
+  if (skills.size === 0) throw new Error("技能库里没有找到包含 SKILL.md 的技能");
+  const template = SETUP_TEMPLATES.includes(options.template) ? options.template : "categories";
+  const modes = { all: { label: "全部技能", all: true } };
+  if (template !== "all-only") {
+    if (template === "categories") {
+      const groups = new Map();
+      for (const [id, category] of categories) {
+        if (!groups.has(category)) groups.set(category, []);
+        groups.get(category).push(id);
+      }
+      const used = new Set(["all", "empty"]);
+      for (const category of [...groups.keys()].sort((a, b) => a.localeCompare(b))) {
+        const key = slugModeKey(category, used);
+        modes[key] = {
+          label: String(category).slice(0, 60) || "未分类",
+          skills: groups.get(category).slice().sort((a, b) => a.localeCompare(b)),
+        };
+      }
+    }
+    modes.empty = { label: "清空技能", skills: [] };
+  }
+  const data = { version: 2, library: libraryDir, target: targetDir, modes };
+  await mkdir(path.dirname(file), { recursive: true });
+  const temporary = `${file}.${process.pid}.tmp`;
+  await writeFile(temporary, JSON.stringify(data, null, 2) + "\n", "utf8");
+  await rename(temporary, file);
+  return loadLibraryState(config);
 }
 
 /* ------------------------------------------------------------------ */
@@ -732,13 +1218,39 @@ export function apply(ctx, config = {}) {
   let queue = Promise.resolve();
   let promptText = "";
   let invalidateSkills = null;
+  let workspaceDir = "";
+
+  // DSH knows the session's real working directory; use it for the first-run
+  // target default when the plugin config does not pin one.
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["workingDirectory"], (wctx) => {
+      const readWorkspace = () => {
+        try {
+          const service = wctx.get("workingDirectory");
+          const value = service && typeof service.defaultDirectory === "string" ? service.defaultDirectory.trim() : "";
+          workspaceDir = value || "";
+        } catch {
+          workspaceDir = "";
+        }
+      };
+      readWorkspace();
+      if (typeof wctx.effect === "function") {
+        wctx.effect(() => () => {
+          workspaceDir = "";
+        }, "dsh-mode: workspace default");
+      }
+    });
+  }
 
   const rememberPrompt = (state) => {
     const current = Array.isArray(state.modes) ? state.modes.find((entry) => entry.key === state.current) : undefined;
     promptText = current && typeof current.prompt === "string" ? current.prompt : "";
   };
   const load = async () => {
-    const state = backend.kind === "hub" ? await loadState(backend.hub) : await loadLibraryState(backend.config);
+    let state;
+    if (backend.kind === "hub") state = await loadState(backend.hub);
+    else if (!existsSync(modesFilePath(backend.config))) state = await librarySetupState(backend.config, workspaceDir);
+    else state = await loadLibraryState(backend.config);
     rememberPrompt(state);
     return state;
   };
@@ -746,16 +1258,140 @@ export function apply(ctx, config = {}) {
     backend.kind === "hub" ? switchMode(backend.hub, backend.python, mode) : switchLibraryMode(backend.config, mode);
   const save = (modes) => saveLibraryModes(backend.config, modes);
 
-  const serialSwitch = (mode) => {
-    const task = queue.then(() => change(mode));
+  const historyFile = historyFilePath(config);
+  const prefsFile = prefsFilePath(config);
+  let historySeq = 0;
+  let revision = 1;
+  const waiters = new Set();
+  const broadcast = () => {
+    revision += 1;
+    for (const wake of [...waiters]) wake();
+  };
+  const enqueue = (work) => {
+    const task = queue.then(work);
     queue = task.catch(() => {});
     return task;
   };
-  const serialSave = (modes) => {
-    const task = queue.then(() => save(modes));
-    queue = task.catch(() => {});
-    return task;
+  const recordHistory = async (entry) => {
+    try {
+      const history = await readHistory(historyFile);
+      history.past.push({
+        ...entry,
+        id: `${Date.now().toString(36)}-${(++historySeq).toString(36)}`,
+        time: Date.now(),
+      });
+      if (history.past.length > HISTORY_LIMIT) history.past.splice(0, history.past.length - HISTORY_LIMIT);
+      history.future = [];
+      await writeJsonFile(historyFile, history);
+    } catch {
+      // History is best-effort: it must never block a mode switch or a save.
+    }
   };
+  const modeLabel = (state, key) => {
+    const found =
+      state && Array.isArray(state.modes) ? state.modes.find((entry) => entry.key === key) : undefined;
+    return (found && found.label) || key || "";
+  };
+
+  // Both switch and save record history inside the serial queue, after reading
+  // the previous state, so concurrent calls cannot interleave their records.
+  const serialSwitch = (mode) =>
+    enqueue(async () => {
+      let before = null;
+      try {
+        before = await load();
+      } catch {
+        before = null;
+      }
+      const result = await change(mode);
+      if (result && result.ok) {
+        const previous = before ? before.current : null;
+        const next = result.data ? result.data.current : null;
+        if (previous && previous !== next) {
+          await recordHistory({
+            kind: "switch",
+            label: `切到「${modeLabel(result.data, next)}」`,
+            before: previous || null,
+            after: next || null,
+          });
+        }
+        broadcast();
+      }
+      return result;
+    });
+  const serialSave = (modes) =>
+    enqueue(async () => {
+      let before = null;
+      try {
+        before = await load();
+      } catch {
+        before = null;
+      }
+      const state = await save(modes);
+      if (before) {
+        const beforeSnapshot = snapshotModes(before.modes);
+        const afterSnapshot = snapshotModes(state.modes);
+        if (JSON.stringify(beforeSnapshot) !== JSON.stringify(afterSnapshot)) {
+          await recordHistory({
+            kind: "save",
+            label: describeModesChange(beforeSnapshot, afterSnapshot),
+            before: beforeSnapshot,
+            after: afterSnapshot,
+          });
+        }
+      }
+      broadcast();
+      return state;
+    });
+  const serialStep = (direction) =>
+    enqueue(async () => {
+      const history = await readHistory(historyFile);
+      const from = direction === "undo" ? history.past : history.future;
+      const to = direction === "undo" ? history.future : history.past;
+      if (from.length === 0) {
+        const error = new Error(direction === "undo" ? "没有可撤销的操作" : "没有可重做的操作");
+        error.code = "empty-history";
+        throw error;
+      }
+      const entry = from[from.length - 1];
+      let state;
+      if (entry.kind === "save") {
+        if (backend.kind !== "library") {
+          const error = new Error("当前是 hub 后端；保存历史只适用于 library 后端");
+          error.code = "read-only";
+          throw error;
+        }
+        state = await save(direction === "undo" ? entry.before : entry.after);
+      } else {
+        const target = direction === "undo" ? entry.before : entry.after;
+        if (typeof target !== "string" || !target) {
+          const error = new Error("这条历史缺少可切回的模式");
+          error.code = "missing-target";
+          throw error;
+        }
+        const result = await change(target);
+        if (!result || !result.ok) {
+          const error = new Error((result && result.message) || "无法切回该模式");
+          error.code = (result && result.code) || "switch-failed";
+          error.status = (result && result.status) || 409;
+          throw error;
+        }
+        state = result.data;
+      }
+      from.pop();
+      to.push(entry);
+      if (to.length > HISTORY_LIMIT) to.splice(0, to.length - HISTORY_LIMIT);
+      await writeJsonFile(historyFile, history);
+      rememberPrompt(state);
+      refreshSkillCatalog();
+      broadcast();
+      return {
+        state,
+        history: publicHistory(history),
+        entry: { id: entry.id, kind: entry.kind, label: entry.label, time: entry.time },
+        direction,
+      };
+    });
 
   void load().catch(() => {});
   ctx.inject(["skills"], (sctx) => {
@@ -848,6 +1484,38 @@ export function apply(ctx, config = {}) {
       },
       {
         kind: "exact",
+        path: `${ROUTE_PREFIX}/preview`,
+        handler: async (req, res) => {
+          if (!guard(req, res, getConnection)) return;
+          if (backend.kind !== "library") {
+            writeJson(res, 400, {
+              ok: false,
+              code: "read-only",
+              message: "当前是 hub 后端；切换预检只适用于 library 后端",
+            });
+            return;
+          }
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== "object" || typeof body.mode !== "string") {
+            writeJson(res, 400, { ok: false, code: "bad-request", message: "请求体需要 { mode: string }" });
+            return;
+          }
+          try {
+            const task = queue.then(() => previewLibraryMode(backend.config, body.mode));
+            queue = task.catch(() => {});
+            const result = await task;
+            if (!result.ok) {
+              writeJson(res, result.status || 400, { ok: false, code: result.code, message: result.message });
+              return;
+            }
+            writeJson(res, 200, { ok: true, data: result.data });
+          } catch (error) {
+            writeJson(res, 500, { ok: false, code: "preview-failed", message: String((error && error.message) || error) });
+          }
+        },
+      },
+      {
+        kind: "exact",
         path: `${ROUTE_PREFIX}/switch`,
         handler: async (req, res) => {
           if (!guard(req, res, getConnection)) return;
@@ -898,6 +1566,152 @@ export function apply(ctx, config = {}) {
           }
         },
       },
+      {
+        kind: "exact",
+        path: `${ROUTE_PREFIX}/setup`,
+        handler: async (req, res) => {
+          if (!guard(req, res, getConnection)) return;
+          if (backend.kind !== "library") {
+            writeJson(res, 400, {
+              ok: false,
+              code: "read-only",
+              message: "当前是 hub 后端；首次设置只适用于 library 后端",
+            });
+            return;
+          }
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== "object" || typeof body.library !== "string" || typeof body.target !== "string") {
+            writeJson(res, 400, {
+              ok: false,
+              code: "bad-request",
+              message: "请求体需要 { library: string, target: string, template?: string }",
+            });
+            return;
+          }
+          try {
+            const task = queue.then(() => setupLibrary(backend.config, body));
+            queue = task.catch(() => {});
+            const state = await task;
+            rememberPrompt(state);
+            refreshSkillCatalog();
+            broadcast();
+            writeJson(res, 200, { ok: true, data: state });
+          } catch (error) {
+            const already = Boolean(error && error.code === "already-configured");
+            writeJson(res, already ? 409 : 400, {
+              ok: false,
+              code: already ? "already-configured" : "setup-failed",
+              message: String((error && error.message) || error),
+            });
+          }
+        },
+      },
+      {
+        kind: "exact",
+        path: `${ROUTE_PREFIX}/history`,
+        handler: async (req, res) => {
+          if (!guard(req, res, getConnection)) return;
+          try {
+            const history = await readHistory(historyFile);
+            writeJson(res, 200, { ok: true, data: publicHistory(history) });
+          } catch (error) {
+            writeJson(res, 500, { ok: false, code: "history-failed", message: String((error && error.message) || error) });
+          }
+        },
+      },
+      {
+        kind: "exact",
+        path: `${ROUTE_PREFIX}/history/step`,
+        handler: async (req, res) => {
+          if (!guard(req, res, getConnection)) return;
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== "object" || (body.direction !== "undo" && body.direction !== "redo")) {
+            writeJson(res, 400, { ok: false, code: "bad-request", message: "请求体需要 { direction: \"undo\" | \"redo\" }" });
+            return;
+          }
+          try {
+            const data = await serialStep(body.direction);
+            writeJson(res, 200, { ok: true, data });
+          } catch (error) {
+            writeJson(res, (error && error.status) || 400, {
+              ok: false,
+              code: (error && error.code) || "history-step-failed",
+              message: String((error && error.message) || error),
+            });
+          }
+        },
+      },
+      {
+        kind: "exact",
+        path: `${ROUTE_PREFIX}/prefs`,
+        handler: async (req, res) => {
+          if (!guard(req, res, getConnection)) return;
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== "object") {
+            writeJson(res, 400, { ok: false, code: "bad-request", message: "请求体需要一个对象" });
+            return;
+          }
+          try {
+            if (Object.prototype.hasOwnProperty.call(body, "undoSeconds")) {
+              const undoSeconds = validUndoSeconds(body.undoSeconds);
+              if (undoSeconds === null) {
+                writeJson(res, 400, {
+                  ok: false,
+                  code: "bad-request",
+                  message: `撤销时长需要是 ${UNDO_MIN_SECONDS}–${UNDO_MAX_SECONDS} 之间的整数秒`,
+                });
+                return;
+              }
+              await enqueue(async () => {
+                await writeJsonFile(prefsFile, { version: 1, undoSeconds });
+                broadcast();
+              });
+              writeJson(res, 200, { ok: true, data: { undoSeconds, min: UNDO_MIN_SECONDS, max: UNDO_MAX_SECONDS } });
+              return;
+            }
+            const prefs = await readPrefs(prefsFile);
+            writeJson(res, 200, { ok: true, data: { ...prefs, min: UNDO_MIN_SECONDS, max: UNDO_MAX_SECONDS } });
+          } catch (error) {
+            writeJson(res, 500, { ok: false, code: "prefs-failed", message: String((error && error.message) || error) });
+          }
+        },
+      },
+      {
+        kind: "exact",
+        path: `${ROUTE_PREFIX}/events`,
+        handler: async (req, res) => {
+          if (!guard(req, res, getConnection)) return;
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== "object") {
+            writeJson(res, 400, { ok: false, code: "bad-request", message: "请求体需要 { since?: number, timeoutMs?: number }" });
+            return;
+          }
+          const since = typeof body.since === "number" && Number.isFinite(body.since) ? body.since : null;
+          const requested =
+            typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) ? Math.round(body.timeoutMs) : 15000;
+          const waitMs = Math.min(25000, Math.max(0, requested));
+          // Long-poll: hold the request while the caller is caught up, wake on
+          // the next mutation (or when the client goes away / the plugin unloads).
+          if (since === revision && waitMs > 0) {
+            await new Promise((resolve) => {
+              let settled = false;
+              let timer = null;
+              const wake = () => {
+                if (settled) return;
+                settled = true;
+                waiters.delete(wake);
+                if (timer) clearTimeout(timer);
+                resolve();
+              };
+              timer = setTimeout(wake, waitMs);
+              if (typeof timer.unref === "function") timer.unref();
+              waiters.add(wake);
+              res.once("close", wake);
+            });
+          }
+          writeJson(res, 200, { ok: true, data: { version: revision, changed: since === null || since !== revision } });
+        },
+      },
     ];
 
     sctx.effect(() => {
@@ -905,5 +1719,8 @@ export function apply(ctx, config = {}) {
         sctx.effect(() => sctx.get("webServer").register(route), `dsh-mode: ${route.path}`);
       }
     }, "dsh-mode: routes");
+    sctx.effect(() => () => {
+      for (const wake of [...waiters]) wake();
+    }, "dsh-mode: events");
   });
 }

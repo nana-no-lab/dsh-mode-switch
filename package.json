@@ -1,12 +1,18 @@
 {
   "name": "dsh-mode-switch",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Switch between whole sets of DSH skills from the composer, with a hub backend and a generic library backend.",
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "check": "node --check index.js && node --check client.js",
-    "test": "node --test"
+    "check": "node --check index.js && node --check client.js && node --check test/routes.test.mjs && node --check test/ui/harness.cjs && node --check test/ui/editor.ui.test.cjs && node --check test/ui/drag.ui.test.cjs && node --check test/ui/extra.ui.test.cjs && node --check test/ui/polish.ui.test.cjs",
+    "test": "node --test --test-isolation=none test/library.test.mjs test/setup.test.mjs test/routes.test.mjs",
+    "test:ui": "node test/ui/editor.ui.test.cjs && node test/ui/drag.ui.test.cjs && node test/ui/extra.ui.test.cjs && node test/ui/polish.ui.test.cjs"
+  },
+  "devDependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-test-renderer": "^18.3.1"
   },
   "exports": {
     ".": "./index.js",

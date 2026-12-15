@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, symlink, realpath, stat, rm } from
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { loadLibraryState, switchLibraryMode, saveLibraryModes } from "../index.js";
+import { loadLibraryState, switchLibraryMode, saveLibraryModes, previewLibraryMode } from "../index.js";
 
 const WRITE_MODES = (modes) => JSON.stringify({ version: 2, modes }, null, 2) + "\n";
 
@@ -139,4 +139,44 @@ test("saving rejects invalid mode payloads", async (t) => {
   await assert.rejects(saveLibraryModes(config, {}), /至少保留一个模式/);
   await assert.rejects(saveLibraryModes(config, { "bad/key": { label: "坏", skills: [] } }), /key/);
   await assert.rejects(saveLibraryModes(config, { ok: { label: "", skills: [] } }), /名称/);
+});
+
+test("preview reports planned links, blocked entries and leaves the target untouched", async (t) => {
+  const { config, modesFile, target, root } = await makeFixture(t);
+  await mkdir(target, { recursive: true });
+  const external = await makeSkill(path.join(root, "external"), "a");
+  const rogueLink = path.join(target, "a");
+  await symlink(external, rogueLink, process.platform === "win32" ? "junction" : "dir");
+  const modesBefore = await readFile(modesFile, "utf8");
+
+  // Preview lists what would really be linked: "b" only, because "a" is blocked.
+  const first = await previewLibraryMode(config, "coding");
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.data.add, ["b"]);
+  assert.deepEqual(first.data.remove, []);
+  assert.equal(first.data.blocked.length, 1);
+  assert.match(first.data.blocked[0], /^a: .*保持原样/);
+  assert.equal(await readFile(modesFile, "utf8"), modesBefore);
+  assert.equal(await realpath(rogueLink), await realpath(external));
+  await assert.rejects(stat(path.join(target, "b")));
+
+  // Apply, then preview a different mode: managed "b" would be removed, the
+  // foreign "a" link would be reported and left alone, "writing" would be added.
+  await switchLibraryMode(config, "coding");
+  const applied = await loadLibraryState(config);
+  assert.equal(applied.current, "coding");
+  const second = await previewLibraryMode(config, "writing");
+  assert.equal(second.ok, true);
+  assert.deepEqual(second.data.add, ["writing"]);
+  assert.deepEqual(second.data.remove, ["b"]);
+  assert.ok(second.data.blocked.some((line) => /^a: .*保持原样/.test(line)));
+  assert.equal(await realpath(rogueLink), await realpath(external));
+  assert.ok(await stat(path.join(target, "b")), "preview must not remove b");
+  await assert.rejects(stat(path.join(target, "writing")));
+  assert.equal((await loadLibraryState(config)).current, "coding");
+
+  // Unknown modes are rejected without side effects.
+  const bad = await previewLibraryMode(config, "no-such-mode");
+  assert.equal(bad.ok, false);
+  assert.equal(bad.status, 400);
 });
